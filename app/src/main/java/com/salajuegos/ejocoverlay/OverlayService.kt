@@ -8,11 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
-import android.graphics.ImageDecoder
 import android.graphics.PixelFormat
 import android.graphics.Typeface
-import android.graphics.drawable.AnimatedImageDrawable
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.os.Build
@@ -24,18 +21,15 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import java.io.File
 
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var rootBloqueoView: FrameLayout? = null
-    private var imgFondoBloqueo: ImageView? = null
 
     private var tarjetaOverlayView: LinearLayout? = null
     private var txtMensaje: TextView? = null
@@ -74,9 +68,6 @@ class OverlayService : Service() {
     private val INTERVALO_OCULTO_MS = 3000L   // 3s en reposo/oculto para ahorrar CPU
     private val INTERVALO_DISCO_MS = 5000L    // Leer archivos solo cada 5s
 
-    private var fondoDrawable: Drawable? = null
-    @Volatile private var preparandoFondo: Boolean = false
-
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_ON) {
@@ -97,16 +88,12 @@ class OverlayService : Service() {
         super.onCreate()
         iniciarNotificacionServicio()
         intentarCrearVentanas()
-        prepararGifUnaVez()
         registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
         handler.post(bucleVigilancia)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         intentarCrearVentanas()
-        if (fondoDrawable == null && !preparandoFondo) {
-            prepararGifUnaVez()
-        }
 
         val accion = intent?.getStringExtra("accion")
         val valorTs = intent?.getLongExtra("ts", 0L) ?: 0L
@@ -188,97 +175,19 @@ class OverlayService : Service() {
         activarBloqueoPantalla()
     }
 
-    private fun prepararGifUnaVez() {
-        if (fondoDrawable != null || preparandoFondo) return
-        preparandoFondo = true
-
-        val fondoResId = resources.getIdentifier("fondo_ejoc", "drawable", packageName)
-        if (fondoResId == 0) {
-            preparandoFondo = false
-            return
-        }
-
-        val metrics = resources.displayMetrics
-        val maxW = metrics.widthPixels.coerceAtLeast(1280)
-        val maxH = metrics.heightPixels.coerceAtLeast(720)
-        val ctx = applicationContext
-
-        Thread {
-            val decodificado: Drawable? = try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val source = ImageDecoder.createSource(ctx.resources, fondoResId)
-                    ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                        val w = info.size.width
-                        val h = info.size.height
-                        if (w > maxW || h > maxH) {
-                            val scale = minOf(maxW.toFloat() / w, maxH.toFloat() / h)
-                            decoder.setTargetSize(
-                                (w * scale).toInt().coerceAtLeast(1),
-                                (h * scale).toInt().coerceAtLeast(1)
-                            )
-                        }
-                    }.apply {
-                        if (this is AnimatedImageDrawable) {
-                            repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                        }
-                    }
-                } else {
-                    ContextCompat.getDrawable(ctx, fondoResId)
-                }
-            } catch (_: Exception) {
-                ContextCompat.getDrawable(ctx, fondoResId)
-            }
-
-            handler.post {
-                fondoDrawable = decodificado
-                preparandoFondo = false
-                if (decodificado != null) {
-                    imgFondoBloqueo?.setImageDrawable(decodificado)
-                    controlarAnimacion(bloqueoPantallaActivo)
-                }
-            }
-        }.start()
-    }
-
-    private fun controlarAnimacion(ejecutar: Boolean) {
-        val d = imgFondoBloqueo?.drawable ?: fondoDrawable
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d is AnimatedImageDrawable) {
-            try {
-                d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                if (ejecutar) {
-                    if (!d.isRunning) d.start()
-                } else {
-                    if (d.isRunning) d.stop()
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
     private fun activarBloqueoPantalla() {
         intentarCrearVentanas()
         val bloqueoView = rootBloqueoView ?: return
         bloqueoPantallaActivo = true
 
-        if (fondoDrawable != null) {
-            if (imgFondoBloqueo?.drawable !== fondoDrawable) {
-                imgFondoBloqueo?.setImageDrawable(fondoDrawable)
-            }
-        } else if (!preparandoFondo) {
-            prepararGifUnaVez()
-        }
-
         bloqueoView.visibility = View.VISIBLE
-        imgFondoBloqueo?.visibility = View.VISIBLE
         tarjetaOverlayView?.visibility = View.GONE
         silenciarAudioTv(true)
-        controlarAnimacion(true)
     }
 
     private fun desactivarBloqueoPantalla() {
         if (!bloqueoPantallaActivo && !audioSilenciadoPorBloqueo) return
         bloqueoPantallaActivo = false
-        controlarAnimacion(false)
         silenciarAudioTv(false)
         rootBloqueoView?.visibility = View.GONE
     }
@@ -312,30 +221,84 @@ class OverlayService : Service() {
         if (!::windowManager.isInitialized) {
             windowManager = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         }
-        val density = ctx.resources.displayMetrics.density
+        val metrics = ctx.resources.displayMetrics
+        val density = metrics.density
         fun dp(v: Int) = (v * density).toInt()
 
-        // 1. Pantalla completa de bloqueo
+        // 1. Cartel nativo de tiempo agotado / pantalla bloqueada (70% de la pantalla)
         if (rootBloqueoView == null) {
             try {
                 val frame = FrameLayout(ctx).apply {
-                    setBackgroundColor(Color.BLACK)
+                    setBackgroundColor(Color.parseColor("#B3050811"))
                     visibility = View.GONE
                 }
 
-                val fondoImg = ImageView(ctx).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    layoutParams = FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                    if (fondoDrawable != null) {
-                        setImageDrawable(fondoDrawable)
-                    }
-                    visibility = View.VISIBLE
+                val fondoCartel = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 26f * density
+                    setColor(Color.parseColor("#F50F172A"))
+                    setStroke((4f * density).toInt().coerceAtLeast(2), Color.parseColor("#EF4444"))
                 }
-                imgFondoBloqueo = fondoImg
-                frame.addView(fondoImg)
+
+                val cartelCentral = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    background = fondoCartel
+                    setPadding(dp(36), dp(28), dp(36), dp(28))
+                    layoutParams = FrameLayout.LayoutParams(
+                        (metrics.widthPixels * 0.70f).toInt(),
+                        (metrics.heightPixels * 0.70f).toInt(),
+                        Gravity.CENTER
+                    )
+                }
+
+                val fondoBadge = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 50f * density
+                    setColor(Color.parseColor("#EF4444"))
+                }
+
+                val badgeMarca = TextView(ctx).apply {
+                    text = "EJOC GAME'S"
+                    textSize = 15f
+                    letterSpacing = 0.08f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    background = fondoBadge
+                    setPadding(dp(22), dp(7), dp(22), dp(7))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        setMargins(0, 0, 0, dp(22))
+                    }
+                }
+
+                val tituloAgotado = TextView(ctx).apply {
+                    text = "SE AGOTÓ TU TIEMPO"
+                    textSize = 38f
+                    gravity = Gravity.CENTER
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        setMargins(0, 0, 0, dp(14))
+                    }
+                }
+
+                val subtituloRenovar = TextView(ctx).apply {
+                    text = "Llama al encargado para renovar"
+                    textSize = 20f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#94A3B8"))
+                }
+
+                cartelCentral.addView(badgeMarca)
+                cartelCentral.addView(tituloAgotado)
+                cartelCentral.addView(subtituloRenovar)
+                frame.addView(cartelCentral)
 
                 val paramsFull = WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
@@ -356,7 +319,7 @@ class OverlayService : Service() {
             }
         }
 
-        // 2. Tarjeta de avisos y tiempos
+        // 2. Tarjeta flotante de avisos y tiempos
         if (tarjetaOverlayView == null) {
             try {
                 val fondo = GradientDrawable().apply {
@@ -656,11 +619,10 @@ class OverlayService : Service() {
             ultimoFinRegistrado = 0L
         }
 
-        // 3. Mantener visible la pantalla de bloqueo si está activa
+        // 3. Mantener visible el cartel nativo de tiempo agotado si está activo
         if (bloqueoPantallaActivo) {
             if (rootBloqueoView?.visibility != View.VISIBLE) rootBloqueoView?.visibility = View.VISIBLE
             if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-            controlarAnimacion(true)
             return false
         }
 
@@ -678,8 +640,6 @@ class OverlayService : Service() {
         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
         silenciarAudioTv(false)
         handler.removeCallbacks(bucleVigilancia)
-        controlarAnimacion(false)
-        fondoDrawable = null
         rootBloqueoView?.let {
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
