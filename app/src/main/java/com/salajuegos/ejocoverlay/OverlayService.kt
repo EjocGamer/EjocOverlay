@@ -11,12 +11,14 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -29,17 +31,19 @@ import java.io.File
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
-    private var rootBloqueoView: FrameLayout? = null
+    private lateinit var displayManager: DisplayManager
 
+    private var rootBloqueoView: FrameLayout? = null
     private var tarjetaOverlayView: LinearLayout? = null
     private var txtMensaje: TextView? = null
     private var txtReloj: TextView? = null
 
     private val handler = Handler(Looper.getMainLooper())
+    private var bucleActivo: Boolean = false
+
     private var ultimoFinRegistrado: Long = 0L
     private var ultimoLibreRegistrado: Long = 0L
     private var ocultarEnMillis: Long = 0L
-    private var diagnosticoHastaMillis: Long = 0L
     private var ruidoHastaMillis: Long = 0L
     private var modoBannerGrande: Boolean = false
 
@@ -48,48 +52,113 @@ class OverlayService : Service() {
     private var memFin: Long = 0L
     private var memInicioLibre: Long = 0L
 
-    // Caché de lectura de archivos para evitar I/O en cada segundo
+    // Caché de lectura de archivos para evitar I/O innecesario
     private var ultimaLecturaDiscoMs: Long = 0L
     private var cacheLibreDisco: Long = 0L
     private var cacheFinDisco: Long = 0L
 
-    // Caché de estilo visual para no recrear GradientDrawable en cada tick
+    // Caché de estilo visual
     private var estiloActual: String = "INICIAL"
 
-    // Control de bloqueo por encendido físico sin tiempo
+    // Control de bloqueo basado en eventos de hardware
     private var bloqueoPantallaActivo: Boolean = false
     private var autorizadoHastaMillis: Long = 0L
     private var audioSilenciadoPorBloqueo: Boolean = false
+    private var ultimoEstadoDisplay: Int = Display.STATE_UNKNOWN
 
     private val DURACION_TIMER_MS = 5000L
     private val DURACION_LIBRE_MS = 10000L
     private val DURACION_RUIDO_MS = 10000L
-    private val INTERVALO_VISIBLE_MS = 1000L  // 1s fluido cuando la tarjeta se ve
-    private val INTERVALO_OCULTO_MS = 3000L   // 3s en reposo/oculto para ahorrar CPU
-    private val INTERVALO_DISCO_MS = 5000L    // Leer archivos solo cada 5s
+    private val INTERVALO_VISIBLE_MS = 1000L
+    private val INTERVALO_SEGUNDO_PLANO_MS = 5000L
+    private val INTERVALO_DISCO_MS = 5000L
 
+    // Listener de hardware de pantalla: dispara al instante cuando el panel del TV enciende o apaga
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val estadoActual = obtenerEstadoDisplayPrincipal()
+            if (estadoActual == ultimoEstadoDisplay) return
+            ultimoEstadoDisplay = estadoActual
+
+            if (estadoActual == Display.STATE_ON) {
+                evaluarBloqueoAlEncender()
+            } else if (estadoActual == Display.STATE_OFF || estadoActual == Display.STATE_DOZE) {
+                // Pre-armar bloqueo en reposo si no hay sesión, para que al encender sea 0 ms
+                prepararEstadoEnReposo()
+            }
+        }
+    }
+
+    // Respaldo para placas antiguas que solo emiten Broadcast de pantalla
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_ON) {
-                evaluarEncendidoFisico()
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    ultimoEstadoDisplay = Display.STATE_ON
+                    evaluarBloqueoAlEncender()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    ultimoEstadoDisplay = Display.STATE_OFF
+                    prepararEstadoEnReposo()
+                }
             }
         }
     }
 
     private val bucleVigilancia = object : Runnable {
         override fun run() {
-            val tarjetaVisible = verificarArchivosEstado()
-            val proximoIntervalo = if (tarjetaVisible) INTERVALO_VISIBLE_MS else INTERVALO_OCULTO_MS
-            handler.postDelayed(this, proximoIntervalo)
+            val estadoTick = procesarTickActivo()
+            when (estadoTick) {
+                EstadoTick.VISIBLE_1S -> {
+                    bucleActivo = true
+                    handler.postDelayed(this, INTERVALO_VISIBLE_MS)
+                }
+                EstadoTick.SESION_OCULTA_5S -> {
+                    bucleActivo = true
+                    handler.postDelayed(this, INTERVALO_SEGUNDO_PLANO_MS)
+                }
+                EstadoTick.REPOSO_DETENER -> {
+                    // Sin sesión ni alertas activas: detener el bucle por completo (0% CPU)
+                    bucleActivo = false
+                }
+            }
         }
+    }
+
+    private enum class EstadoTick {
+        VISIBLE_1S,
+        SESION_OCULTA_5S,
+        REPOSO_DETENER
     }
 
     override fun onCreate() {
         super.onCreate()
         iniciarNotificacionServicio()
         intentarCrearVentanas()
-        registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
-        handler.post(bucleVigilancia)
+
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        displayManager.registerDisplayListener(displayListener, handler)
+
+        val filtro = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        registerReceiver(screenReceiver, filtro)
+
+        // Sincronizar archivos una sola vez al arrancar el servicio
+        cacheLibreDisco = leerTimestampLocal("sala_libre.txt")
+        cacheFinDisco = leerTimestampLocal("sala_fin.txt")
+        ultimaLecturaDiscoMs = System.currentTimeMillis()
+
+        ultimoEstadoDisplay = obtenerEstadoDisplayPrincipal()
+        if (ultimoEstadoDisplay == Display.STATE_ON) {
+            evaluarBloqueoAlEncender()
+        }
+        arrancarBucleSiNecesario()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -101,6 +170,7 @@ class OverlayService : Service() {
             ultimaLecturaDiscoMs = 0L
             when (accion) {
                 "TIMER" -> {
+                    autorizadoHastaMillis = System.currentTimeMillis() + 10000L
                     desactivarBloqueoPantalla()
                     memModo = "TIMER"
                     memFin = valorTs
@@ -108,6 +178,7 @@ class OverlayService : Service() {
                     ultimoLibreRegistrado = 0L
                 }
                 "LIBRE" -> {
+                    autorizadoHastaMillis = System.currentTimeMillis() + 10000L
                     desactivarBloqueoPantalla()
                     memModo = "LIBRE"
                     memInicioLibre = valorTs
@@ -117,6 +188,7 @@ class OverlayService : Service() {
                     ocultarEnMillis = System.currentTimeMillis() + DURACION_LIBRE_MS
                 }
                 "ESPERA" -> {
+                    autorizadoHastaMillis = System.currentTimeMillis() + 10000L
                     desactivarBloqueoPantalla()
                     memModo = "ESPERA"
                     memInicioLibre = valorTs
@@ -127,11 +199,10 @@ class OverlayService : Service() {
                     ruidoHastaMillis = System.currentTimeMillis() + DURACION_RUIDO_MS
                 }
                 "PERMITIR" -> {
-                    autorizadoHastaMillis = System.currentTimeMillis() + 20000L
+                    autorizadoHastaMillis = System.currentTimeMillis() + 25000L
                     desactivarBloqueoPantalla()
                 }
                 "CLEAR" -> {
-                    desactivarBloqueoPantalla()
                     ruidoHastaMillis = 0L
                     memModo = "NONE"
                     memFin = 0L
@@ -140,38 +211,67 @@ class OverlayService : Service() {
                     ultimoLibreRegistrado = 0L
                     cacheLibreDisco = 0L
                     cacheFinDisco = 0L
+                    desactivarBloqueoPantalla()
                 }
             }
         }
 
-        handler.removeCallbacks(bucleVigilancia)
-        handler.post(bucleVigilancia)
+        arrancarBucleSiNecesario()
         return START_STICKY
     }
 
-    private fun tieneSesionActiva(): Boolean {
+    private fun arrancarBucleSiNecesario() {
+        handler.removeCallbacks(bucleVigilancia)
+        bucleActivo = true
+        handler.post(bucleVigilancia)
+    }
+
+    private fun obtenerEstadoDisplayPrincipal(): Int {
+        return try {
+            val display = if (::displayManager.isInitialized) {
+                displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+            } else {
+                (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)
+            }
+            display?.state ?: Display.STATE_ON
+        } catch (_: Exception) {
+            Display.STATE_ON
+        }
+    }
+
+    private fun tieneSesionActivaEnMemoriaODisco(): Boolean {
         val ahoraSeg = System.currentTimeMillis() / 1000L
 
-        var inicioLibre = leerTimestampLocal("sala_libre.txt")
-        if (inicioLibre == 0L && (memModo == "LIBRE" || memModo == "ESPERA")) {
-            inicioLibre = memInicioLibre
+        val inicioLibre = when {
+            memModo == "LIBRE" || memModo == "ESPERA" -> memInicioLibre
+            cacheLibreDisco > 0L -> cacheLibreDisco
+            else -> leerTimestampLocal("sala_libre.txt").also { cacheLibreDisco = it }
         }
         if (inicioLibre > 1700000000L && ahoraSeg >= inicioLibre) return true
 
-        var fin = leerTimestampLocal("sala_fin.txt")
-        if (fin == 0L && memModo == "TIMER") {
-            fin = memFin
+        val fin = when {
+            memModo == "TIMER" -> memFin
+            cacheFinDisco > 0L -> cacheFinDisco
+            else -> leerTimestampLocal("sala_fin.txt").also { cacheFinDisco = it }
         }
         if (fin > 1700000000L && (fin - ahoraSeg) > 0) return true
 
         return false
     }
 
-    private fun evaluarEncendidoFisico() {
+    private fun prepararEstadoEnReposo() {
         val ahoraMs = System.currentTimeMillis()
         if (ahoraMs < autorizadoHastaMillis) return
-        if (tieneSesionActiva()) return
+        if (tieneSesionActivaEnMemoriaODisco()) return
+        // Deja el cartel ya visible en la capa overlay mientras el panel físico está apagado:
+        // en el instante en que el usuario pulse Power en el control, ya está dibujado (0 ms de demora)
+        activarBloqueoPantalla()
+    }
 
+    private fun evaluarBloqueoAlEncender() {
+        val ahoraMs = System.currentTimeMillis()
+        if (ahoraMs < autorizadoHastaMillis) return
+        if (tieneSesionActivaEnMemoriaODisco()) return
         activarBloqueoPantalla()
     }
 
@@ -180,7 +280,9 @@ class OverlayService : Service() {
         val bloqueoView = rootBloqueoView ?: return
         bloqueoPantallaActivo = true
 
-        bloqueoView.visibility = View.VISIBLE
+        if (bloqueoView.visibility != View.VISIBLE) {
+            bloqueoView.visibility = View.VISIBLE
+        }
         tarjetaOverlayView?.visibility = View.GONE
         silenciarAudioTv(true)
     }
@@ -333,18 +435,18 @@ class OverlayService : Service() {
                     orientation = LinearLayout.VERTICAL
                     background = fondo
                     setPadding(dp(18), dp(12), dp(20), dp(12))
-                    visibility = View.VISIBLE
+                    visibility = View.GONE
                 }
 
                 txtMensaje = TextView(ctx).apply {
-                    text = "✅ EjocOverlay conectado"
+                    text = ""
                     textSize = 14f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(Color.parseColor("#38BDF8"))
                 }
 
                 txtReloj = TextView(ctx).apply {
-                    text = "Esperando tiempo..."
+                    text = ""
                     textSize = 22f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(Color.WHITE)
@@ -369,7 +471,6 @@ class OverlayService : Service() {
                 windowManager.addView(tarjetaOverlayView, paramsEsquina)
                 estiloActual = "INICIAL"
                 modoBannerGrande = false
-                diagnosticoHastaMillis = System.currentTimeMillis() + 6000L
             } catch (_: Exception) {
                 tarjetaOverlayView = null
             }
@@ -504,9 +605,9 @@ class OverlayService : Service() {
         return 0L
     }
 
-    private fun verificarArchivosEstado(): Boolean {
+    private fun procesarTickActivo(): EstadoTick {
         intentarCrearVentanas()
-        val tarjeta = tarjetaOverlayView ?: return false
+        val tarjeta = tarjetaOverlayView ?: return EstadoTick.REPOSO_DETENER
         val ahoraMs = System.currentTimeMillis()
         val ahoraSeg = ahoraMs / 1000L
 
@@ -517,7 +618,7 @@ class OverlayService : Service() {
             txtReloj?.text = "Por favor baja el volumen de la voz o se te quitará el servicio"
             actualizarEstiloCaja("RUIDO", "#EF4444", "#FDE047", "#FCA5A5")
             if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
-            return true
+            return EstadoTick.VISIBLE_1S
         } else if (modoBannerGrande) {
             aplicarLayoutTarjeta(centradoGrande = false)
         }
@@ -550,7 +651,7 @@ class OverlayService : Service() {
             val debeMostrar = esEspera || (ahoraMs < ocultarEnMillis)
             if (!debeMostrar) {
                 if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-                return false
+                return EstadoTick.SESION_OCULTA_5S
             }
 
             val transcurrido = (ahoraSeg - inicioLibre).toInt()
@@ -570,7 +671,7 @@ class OverlayService : Service() {
             }
 
             if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
-            return true
+            return EstadoTick.VISIBLE_1S
         } else {
             ultimoLibreRegistrado = 0L
         }
@@ -596,7 +697,7 @@ class OverlayService : Service() {
             val debeMostrar = esAlerta || (ahoraMs < ocultarEnMillis)
             if (!debeMostrar) {
                 if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-                return false
+                return EstadoTick.SESION_OCULTA_5S
             }
 
             val h = restante / 3600
@@ -614,32 +715,29 @@ class OverlayService : Service() {
             }
 
             if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
-            return true
+            return EstadoTick.VISIBLE_1S
         } else {
             ultimoFinRegistrado = 0L
         }
 
-        // 3. Mantener visible el cartel nativo de tiempo agotado si está activo
-        if (bloqueoPantallaActivo) {
-            if (rootBloqueoView?.visibility != View.VISIBLE) rootBloqueoView?.visibility = View.VISIBLE
-            if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-            return false
+        // 3. Sin sesión activa ni alertas: ocultar tarjeta flotante y detener el bucle (0% CPU)
+        if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
+        if (bloqueoPantallaActivo && rootBloqueoView?.visibility != View.VISIBLE) {
+            rootBloqueoView?.visibility = View.VISIBLE
         }
-
-        // 4. Cartel inicial de conexión (6 segundos al iniciar)
-        if (ahoraMs < diagnosticoHastaMillis) {
-            if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
-            return true
-        } else {
-            if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-            return false
-        }
+        return EstadoTick.REPOSO_DETENER
     }
 
     override fun onDestroy() {
+        try {
+            if (::displayManager.isInitialized) {
+                displayManager.unregisterDisplayListener(displayListener)
+            }
+        } catch (_: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
         silenciarAudioTv(false)
         handler.removeCallbacks(bucleVigilancia)
+        bucleActivo = false
         rootBloqueoView?.let {
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
