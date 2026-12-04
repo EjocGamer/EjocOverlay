@@ -46,6 +46,8 @@ class OverlayService : Service() {
     private var ultimoLibreRegistrado: Long = 0L
     private var ocultarEnMillis: Long = 0L
     private var diagnosticoHastaMillis: Long = 0L
+    private var ruidoHastaMillis: Long = 0L
+    private var modoBannerGrande: Boolean = false
 
     // Estados en memoria: "TIMER", "LIBRE", "ESPERA", "NONE"
     private var memModo: String = "NONE"
@@ -67,6 +69,7 @@ class OverlayService : Service() {
 
     private val DURACION_TIMER_MS = 5000L
     private val DURACION_LIBRE_MS = 10000L
+    private val DURACION_RUIDO_MS = 10000L
     private val INTERVALO_VISIBLE_MS = 1000L  // 1s fluido cuando la tarjeta se ve
     private val INTERVALO_OCULTO_MS = 3000L   // 3s en reposo/oculto para ahorrar CPU
     private val INTERVALO_DISCO_MS = 5000L    // Leer archivos solo cada 5s
@@ -108,7 +111,6 @@ class OverlayService : Service() {
         val accion = intent?.getStringExtra("accion")
         val valorTs = intent?.getLongExtra("ts", 0L) ?: 0L
         if (accion != null) {
-            // Forzar lectura fresca de disco si llega un comando externo
             ultimaLecturaDiscoMs = 0L
             when (accion) {
                 "TIMER" -> {
@@ -134,12 +136,16 @@ class OverlayService : Service() {
                     memFin = 0L
                     ultimoFinRegistrado = 0L
                 }
+                "RUIDO" -> {
+                    ruidoHastaMillis = System.currentTimeMillis() + DURACION_RUIDO_MS
+                }
                 "PERMITIR" -> {
                     autorizadoHastaMillis = System.currentTimeMillis() + 20000L
                     desactivarBloqueoPantalla()
                 }
                 "CLEAR" -> {
                     desactivarBloqueoPantalla()
+                    ruidoHastaMillis = 0L
                     memModo = "NONE"
                     memFin = 0L
                     memInicioLibre = 0L
@@ -350,7 +356,7 @@ class OverlayService : Service() {
             }
         }
 
-        // 2. Tarjeta compacta de avisos y tiempos en esquina superior derecha
+        // 2. Tarjeta de avisos y tiempos
         if (tarjetaOverlayView == null) {
             try {
                 val fondo = GradientDrawable().apply {
@@ -399,6 +405,7 @@ class OverlayService : Service() {
 
                 windowManager.addView(tarjetaOverlayView, paramsEsquina)
                 estiloActual = "INICIAL"
+                modoBannerGrande = false
                 diagnosticoHastaMillis = System.currentTimeMillis() + 6000L
             } catch (_: Exception) {
                 tarjetaOverlayView = null
@@ -429,15 +436,91 @@ class OverlayService : Service() {
         estiloActual = claveEstilo
 
         val density = resources.displayMetrics.density
+        val grosorBorde = if (claveEstilo == "RUIDO") (4f * density).toInt() else (2f * density).toInt()
+        val fondoHex = if (claveEstilo == "RUIDO") "#F70F172A" else "#F20F172A"
+        val radio = if (claveEstilo == "RUIDO") 18f * density else 14f * density
+
         val fondo = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 14f * density
-            setColor(Color.parseColor("#F20F172A"))
-            setStroke((2f * density).toInt(), Color.parseColor(bordeHex))
+            cornerRadius = radio
+            setColor(Color.parseColor(fondoHex))
+            setStroke(grosorBorde, Color.parseColor(bordeHex))
         }
         tarjetaOverlayView?.background = fondo
         txtMensaje?.setTextColor(Color.parseColor(colorTextoTitulo))
         txtReloj?.setTextColor(Color.parseColor(colorReloj))
+    }
+
+    private fun aplicarLayoutTarjeta(centradoGrande: Boolean) {
+        if (modoBannerGrande == centradoGrande) return
+        val tarjeta = tarjetaOverlayView ?: return
+        modoBannerGrande = centradoGrande
+
+        val metrics = resources.displayMetrics
+        val density = metrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        val tipoVentana = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = if (centradoGrande) {
+            tarjeta.gravity = Gravity.CENTER
+            tarjeta.setPadding(dp(32), dp(26), dp(32), dp(26))
+            txtMensaje?.apply {
+                gravity = Gravity.CENTER
+                textSize = 32f
+            }
+            txtReloj?.apply {
+                gravity = Gravity.CENTER
+                textSize = 21f
+                setPadding(0, dp(8), 0, 0)
+            }
+            WindowManager.LayoutParams(
+                (metrics.widthPixels * 0.86f).toInt(),
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                tipoVentana,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.CENTER
+                x = 0
+                y = 0
+            }
+        } else {
+            tarjeta.gravity = Gravity.START
+            tarjeta.setPadding(dp(18), dp(12), dp(20), dp(12))
+            txtMensaje?.apply {
+                gravity = Gravity.START
+                textSize = 14f
+            }
+            txtReloj?.apply {
+                gravity = Gravity.START
+                textSize = 22f
+                setPadding(0, 0, 0, 0)
+            }
+            WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                tipoVentana,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = dp(32)
+                y = dp(32)
+            }
+        }
+
+        try {
+            windowManager.updateViewLayout(tarjeta, params)
+        } catch (_: Exception) {
+        }
     }
 
     private fun leerTimestampLocal(nombreArchivo: String): Long {
@@ -458,15 +541,23 @@ class OverlayService : Service() {
         return 0L
     }
 
-    /**
-     * Devuelve true si la tarjeta está visible (para refrescar cada 1s)
-     * o false si está oculta (para descansar el bucle a 3s).
-     */
     private fun verificarArchivosEstado(): Boolean {
         intentarCrearVentanas()
         val tarjeta = tarjetaOverlayView ?: return false
         val ahoraMs = System.currentTimeMillis()
         val ahoraSeg = ahoraMs / 1000L
+
+        // 0. Prioridad visual temporal: Alerta de ruido (10 segundos centrado en pantalla)
+        if (ahoraMs < ruidoHastaMillis) {
+            aplicarLayoutTarjeta(centradoGrande = true)
+            txtMensaje?.text = "🔇 MODEREMOS EL RUIDO"
+            txtReloj?.text = "Por favor baja el volumen de la voz o se te quitará el servicio"
+            actualizarEstiloCaja("RUIDO", "#EF4444", "#FDE047", "#FCA5A5")
+            if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
+            return true
+        } else if (modoBannerGrande) {
+            aplicarLayoutTarjeta(centradoGrande = false)
+        }
 
         if (ahoraMs - ultimaLecturaDiscoMs >= INTERVALO_DISCO_MS) {
             cacheLibreDisco = leerTimestampLocal("sala_libre.txt")
