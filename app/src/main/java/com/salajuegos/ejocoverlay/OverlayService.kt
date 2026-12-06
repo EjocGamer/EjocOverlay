@@ -349,16 +349,35 @@ class OverlayService : Service() {
 
     // ==================== CONTROL NATIVO DE HARDWARE EN EL TV ====================
 
-    private fun ajustarVolumenNativo(subir: Boolean) {
+    private fun ajustarVolumenNativo(porcentaje: Int) {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, AudioManager.FLAG_SHOW_UI)
-            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+            } else {
+                0
+            }
+            val nivelDestino = (minVol + ((porcentaje / 100f) * (maxVol - minVol))).toInt().coerceIn(minVol, maxVol)
+            val nivelAntes = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nivelDestino, AudioManager.FLAG_SHOW_UI)
+
+            // Si el firmware del TV ignora setStreamVolume directo, mover por pasos relativos
+            val nivelDespues = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (nivelDespues == nivelAntes && nivelDestino != nivelAntes) {
+                val diferencia = nivelDestino - nivelAntes
+                val direccion = if (diferencia > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                val pasos = kotlin.math.abs(diferencia).coerceAtMost(maxVol)
+                repeat(pasos) { idx ->
+                    val flag = if (idx == pasos - 1) AudioManager.FLAG_SHOW_UI else 0
+                    audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, flag)
+                }
+            }
         } catch (_: Exception) {
-            enviarKeyEventHardware(if (subir) KeyEvent.KEYCODE_VOLUME_UP else KeyEvent.KEYCODE_VOLUME_DOWN)
         }
     }
+
 
     private fun alternarMuteNativo() {
         try {
