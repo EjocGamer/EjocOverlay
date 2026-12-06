@@ -349,7 +349,18 @@ class OverlayService : Service() {
 
     // ==================== CONTROL NATIVO DE HARDWARE EN EL TV ====================
 
-    private fun ajustarVolumenNativo(porcentaje: Int) {
+    private fun ajustarVolumenNativo(subir: Boolean) {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, AudioManager.FLAG_SHOW_UI)
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
+        } catch (_: Exception) {
+            enviarKeyEventHardware(if (subir) KeyEvent.KEYCODE_VOLUME_UP else KeyEvent.KEYCODE_VOLUME_DOWN)
+        }
+    }
+
+    private fun establecerVolumenNativo(porcentaje: Int) {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -363,7 +374,6 @@ class OverlayService : Service() {
 
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nivelDestino, AudioManager.FLAG_SHOW_UI)
 
-            // Si el firmware del TV ignora setStreamVolume directo, mover por pasos relativos
             val nivelDespues = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (nivelDespues == nivelAntes && nivelDestino != nivelAntes) {
                 val diferencia = nivelDestino - nivelAntes
