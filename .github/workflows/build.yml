@@ -1,8 +1,10 @@
 name: Compilar Overlay TV
 on:
   push:
-    branches: [ main, master ]
-  workflow_dispatch:
+    branches: [ main ]
+
+permissions:
+  contents: write
 
 jobs:
   build:
