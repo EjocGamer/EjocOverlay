@@ -350,15 +350,13 @@ class OverlayService : Service() {
     // ==================== CONTROL NATIVO DE HARDWARE EN EL TV ====================
 
     private fun ajustarVolumenNativo(subir: Boolean) {
-        try {
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, AudioManager.FLAG_SHOW_UI)
-            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
-        } catch (_: Exception) {
-            enviarKeyEventHardware(if (subir) KeyEvent.KEYCODE_VOLUME_UP else KeyEvent.KEYCODE_VOLUME_DOWN)
-        }
+    try {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
+    } catch (_: Exception) {
     }
+}
 
     private fun establecerVolumenNativo(porcentaje: Int) {
         try {
