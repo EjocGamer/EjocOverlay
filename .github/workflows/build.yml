@@ -20,6 +20,12 @@ jobs:
           gradle-version: '8.2'
       - name: Compilar APK Overlay
         run: gradle assembleDebug
+      - name: Configurar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
       - name: Subir APK Overlay
         uses: actions/upload-artifact@v4
         with:
