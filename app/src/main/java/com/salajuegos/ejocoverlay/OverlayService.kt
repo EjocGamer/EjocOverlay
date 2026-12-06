@@ -1,5 +1,6 @@
 package com.salajuegos.ejocoverlay
 
+import android.app.Instrumentation
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -13,25 +14,34 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
+import android.media.tv.TvContract
+import android.media.tv.TvInputInfo
+import android.media.tv.TvInputManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
 
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var displayManager: DisplayManager
+    private var servidorHttp: ServidorLocalTv? = null
+    private val hardwareExecutor = Executors.newSingleThreadExecutor()
 
     private var rootBloqueoView: FrameLayout? = null
     private var tarjetaOverlayView: LinearLayout? = null
@@ -47,22 +57,15 @@ class OverlayService : Service() {
     private var ruidoHastaMillis: Long = 0L
     private var modoBannerGrande: Boolean = false
 
-    // Estados en memoria: "TIMER", "LIBRE", "ESPERA", "NONE"
-    private var memModo: String = "NONE"
-    private var memFin: Long = 0L
-    private var memInicioLibre: Long = 0L
+    // Estado autoritativo en memoria: "TIMER", "LIBRE", "ESPERA", "NONE"
+    @Volatile private var memModo: String = "NONE"
+    @Volatile private var memFin: Long = 0L
+    @Volatile private var memInicioLibre: Long = 0L
 
-    // Caché de lectura de archivos para evitar I/O innecesario
-    private var ultimaLecturaDiscoMs: Long = 0L
-    private var cacheLibreDisco: Long = 0L
-    private var cacheFinDisco: Long = 0L
-
-    // Caché de estilo visual
     private var estiloActual: String = "INICIAL"
 
-    // Control de bloqueo basado en eventos de hardware
-    private var bloqueoPantallaActivo: Boolean = false
-    private var autorizadoHastaMillis: Long = 0L
+    @Volatile private var bloqueoPantallaActivo: Boolean = false
+    @Volatile private var autorizadoHastaMillis: Long = 0L
     private var audioSilenciadoPorBloqueo: Boolean = false
     private var ultimoEstadoDisplay: Int = Display.STATE_UNKNOWN
 
@@ -71,9 +74,7 @@ class OverlayService : Service() {
     private val DURACION_RUIDO_MS = 10000L
     private val INTERVALO_VISIBLE_MS = 1000L
     private val INTERVALO_SEGUNDO_PLANO_MS = 5000L
-    private val INTERVALO_DISCO_MS = 5000L
 
-    // Listener de hardware de pantalla: dispara al instante cuando el panel del TV enciende o apaga
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
@@ -86,13 +87,11 @@ class OverlayService : Service() {
             if (estadoActual == Display.STATE_ON) {
                 evaluarBloqueoAlEncender()
             } else if (estadoActual == Display.STATE_OFF || estadoActual == Display.STATE_DOZE) {
-                // Pre-armar bloqueo en reposo si no hay sesión, para que al encender sea 0 ms
                 prepararEstadoEnReposo()
             }
         }
     }
 
-    // Respaldo para placas antiguas que solo emiten Broadcast de pantalla
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -121,7 +120,6 @@ class OverlayService : Service() {
                     handler.postDelayed(this, INTERVALO_SEGUNDO_PLANO_MS)
                 }
                 EstadoTick.REPOSO_DETENER -> {
-                    // Sin sesión ni alertas activas: detener el bucle por completo (0% CPU)
                     bucleActivo = false
                 }
             }
@@ -138,6 +136,7 @@ class OverlayService : Service() {
         super.onCreate()
         iniciarNotificacionServicio()
         intentarCrearVentanas()
+        restaurarEstadoPersistido()
 
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         displayManager.registerDisplayListener(displayListener, handler)
@@ -149,15 +148,15 @@ class OverlayService : Service() {
         }
         registerReceiver(screenReceiver, filtro)
 
-        // Sincronizar archivos una sola vez al arrancar el servicio
-        cacheLibreDisco = leerTimestampLocal("sala_libre.txt")
-        cacheFinDisco = leerTimestampLocal("sala_fin.txt")
-        ultimaLecturaDiscoMs = System.currentTimeMillis()
-
         ultimoEstadoDisplay = obtenerEstadoDisplayPrincipal()
         if (ultimoEstadoDisplay == Display.STATE_ON) {
             evaluarBloqueoAlEncender()
         }
+
+        servidorHttp = ServidorLocalTv(8765) { ruta, metodo, body ->
+            procesarPeticionHttp(ruta, metodo, body)
+        }.also { it.iniciar() }
+
         arrancarBucleSiNecesario()
     }
 
@@ -167,58 +166,320 @@ class OverlayService : Service() {
         val accion = intent?.getStringExtra("accion")
         val valorTs = intent?.getLongExtra("ts", 0L) ?: 0L
         if (accion != null) {
-            ultimaLecturaDiscoMs = 0L
-            when (accion) {
-                "TIMER" -> {
-                    autorizadoHastaMillis = System.currentTimeMillis() + 10000L
-                    desactivarBloqueoPantalla()
-                    memModo = "TIMER"
-                    memFin = valorTs
-                    memInicioLibre = 0L
-                    ultimoLibreRegistrado = 0L
-                }
-                "LIBRE" -> {
-                    autorizadoHastaMillis = System.currentTimeMillis() + 10000L
-                    desactivarBloqueoPantalla()
-                    memModo = "LIBRE"
-                    memInicioLibre = valorTs
-                    memFin = 0L
-                    ultimoFinRegistrado = 0L
-                    ultimoLibreRegistrado = valorTs
-                    ocultarEnMillis = System.currentTimeMillis() + DURACION_LIBRE_MS
-                }
-                "ESPERA" -> {
-                    autorizadoHastaMillis = System.currentTimeMillis() + 10000L
-                    desactivarBloqueoPantalla()
-                    memModo = "ESPERA"
-                    memInicioLibre = valorTs
-                    memFin = 0L
-                    ultimoFinRegistrado = 0L
-                }
-                "RUIDO" -> {
-                    ruidoHastaMillis = System.currentTimeMillis() + DURACION_RUIDO_MS
-                }
-                "PERMITIR" -> {
-                    autorizadoHastaMillis = System.currentTimeMillis() + 25000L
-                    desactivarBloqueoPantalla()
-                }
-                "CLEAR" -> {
-                    ruidoHastaMillis = 0L
-                    memModo = "NONE"
-                    memFin = 0L
-                    memInicioLibre = 0L
-                    ultimoFinRegistrado = 0L
-                    ultimoLibreRegistrado = 0L
-                    cacheLibreDisco = 0L
-                    cacheFinDisco = 0L
-                    desactivarBloqueoPantalla()
-                }
-            }
+            aplicarAccionEstado(accion, valorTs, 0)
         }
 
         arrancarBucleSiNecesario()
         return START_STICKY
     }
+
+    // ==================== MOTOR DE COMANDOS HTTP / JSON ====================
+
+    private fun procesarPeticionHttp(ruta: String, metodo: String, body: JSONObject): JSONObject {
+        if (metodo == "POST" || ruta == "/accion") {
+            val accion = body.optString("accion", "").uppercase()
+            val minutos = body.optInt("minutos", 0)
+            val ts = body.optLong("ts", 0L)
+
+            if (accion.isNotEmpty()) {
+                aplicarAccionEstado(accion, ts, minutos)
+            }
+        }
+        return construirJsonEstadoActual()
+    }
+
+    private fun aplicarAccionEstado(accion: String, tsExplicito: Long, minutos: Int) {
+        val ahoraSeg = System.currentTimeMillis() / 1000L
+
+        when (accion) {
+            "TIMER" -> {
+                val finFinal = if (tsExplicito > 1700000000L) tsExplicito else (ahoraSeg + (minutos * 60L))
+                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                memModo = "TIMER"
+                memFin = finFinal
+                memInicioLibre = 0L
+                ultimoLibreRegistrado = 0L
+                persistirEstado("TIMER", finFinal, 0L)
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    arrancarBucleSiNecesario()
+                }
+            }
+            "SUMAR" -> {
+                val baseSeg = if (memModo == "TIMER" && memFin > ahoraSeg) (memFin - ahoraSeg) else 0L
+                val segYaJugadosEnLibre = if ((memModo == "LIBRE" || memModo == "ESPERA") && memInicioLibre > 1700000000L && ahoraSeg >= memInicioLibre) {
+                    (ahoraSeg - memInicioLibre)
+                } else {
+                    0L
+                }
+                val totalSeg = (baseSeg + (minutos * 60L) - segYaJugadosEnLibre).coerceAtLeast(0L)
+                val nuevoFin = ahoraSeg + totalSeg
+
+                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                memModo = "TIMER"
+                memFin = nuevoFin
+                memInicioLibre = 0L
+                ultimoLibreRegistrado = 0L
+                persistirEstado("TIMER", nuevoFin, 0L)
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    arrancarBucleSiNecesario()
+                }
+            }
+            "LIBRE" -> {
+                val inicio = if (tsExplicito > 1700000000L) tsExplicito else ahoraSeg
+                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                memModo = "LIBRE"
+                memInicioLibre = inicio
+                memFin = 0L
+                ultimoFinRegistrado = 0L
+                ultimoLibreRegistrado = inicio
+                ocultarEnMillis = System.currentTimeMillis() + DURACION_LIBRE_MS
+                persistirEstado("LIBRE", 0L, inicio)
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    arrancarBucleSiNecesario()
+                }
+            }
+            "ESPERA" -> {
+                val inicio = if (tsExplicito > 1700000000L) tsExplicito else ahoraSeg
+                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                memModo = "ESPERA"
+                memInicioLibre = inicio
+                memFin = 0L
+                ultimoFinRegistrado = 0L
+                persistirEstado("ESPERA", 0L, inicio)
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    arrancarBucleSiNecesario()
+                }
+            }
+            "RUIDO" -> {
+                ruidoHastaMillis = System.currentTimeMillis() + DURACION_RUIDO_MS
+                handler.post { arrancarBucleSiNecesario() }
+            }
+            "PERMITIR", "ENCENDER" -> {
+                autorizadoHastaMillis = System.currentTimeMillis() + 25000L
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    despertarYCambiarHdmi1()
+                }
+            }
+            "HDMI1" -> {
+                handler.post { saltarAHdmi1Nativo() }
+            }
+            "VOL_UP" -> {
+                ajustarVolumenNativo(subir = true)
+            }
+            "VOL_DOWN" -> {
+                ajustarVolumenNativo(subir = false)
+            }
+            "MUTE" -> {
+                alternarMuteNativo()
+            }
+            "APAGAR" -> {
+                ruidoHastaMillis = 0L
+                memModo = "NONE"
+                memFin = 0L
+                memInicioLibre = 0L
+                ultimoFinRegistrado = 0L
+                ultimoLibreRegistrado = 0L
+                persistirEstado("NONE", 0L, 0L)
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    arrancarBucleSiNecesario()
+                    enviarKeyEventHardware(KeyEvent.KEYCODE_POWER)
+                }
+            }
+            "CLEAR" -> {
+                ruidoHastaMillis = 0L
+                memModo = "NONE"
+                memFin = 0L
+                memInicioLibre = 0L
+                ultimoFinRegistrado = 0L
+                ultimoLibreRegistrado = 0L
+                persistirEstado("NONE", 0L, 0L)
+                handler.post {
+                    desactivarBloqueoPantalla()
+                    arrancarBucleSiNecesario()
+                }
+            }
+        }
+    }
+
+    private fun construirJsonEstadoActual(): JSONObject {
+        val ahoraSeg = System.currentTimeMillis() / 1000L
+        val pantallaOn = (obtenerEstadoDisplayPrincipal() == Display.STATE_ON)
+
+        val modoActual: String
+        val segundosValor: Int
+
+        when {
+            (memModo == "LIBRE" || memModo == "ESPERA") && memInicioLibre > 1700000000L && ahoraSeg >= memInicioLibre -> {
+                modoActual = memModo
+                segundosValor = (ahoraSeg - memInicioLibre).toInt()
+            }
+            memModo == "TIMER" && memFin > ahoraSeg -> {
+                modoActual = "TIMER"
+                segundosValor = (memFin - ahoraSeg).toInt()
+            }
+            else -> {
+                modoActual = "NONE"
+                segundosValor = 0
+            }
+        }
+
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val muteado = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        } else {
+            audioSilenciadoPorBloqueo
+        }
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("encendida", pantallaOn)
+            put("modo", modoActual)
+            put("segundos", segundosValor)
+            put("mute", muteado)
+            put("bloqueoVisible", bloqueoPantallaActivo)
+            put("serverTs", ahoraSeg)
+        }
+    }
+
+    // ==================== CONTROL NATIVO DE HARDWARE EN EL TV ====================
+
+    private fun ajustarVolumenNativo(subir: Boolean) {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, AudioManager.FLAG_SHOW_UI)
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
+        } catch (_: Exception) {
+            enviarKeyEventHardware(if (subir) KeyEvent.KEYCODE_VOLUME_UP else KeyEvent.KEYCODE_VOLUME_DOWN)
+        }
+    }
+
+    private fun alternarMuteNativo() {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val estaMute = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                val adj = if (estaMute) AudioManager.ADJUST_UNMUTE else AudioManager.ADJUST_MUTE
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, adj, AudioManager.FLAG_SHOW_UI)
+            } else {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+            }
+        } catch (_: Exception) {
+            enviarKeyEventHardware(KeyEvent.KEYCODE_VOLUME_MUTE)
+        }
+    }
+
+    private fun despertarYCambiarHdmi1() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                "EjocOverlay:WakeTv"
+            )
+            wl.acquire(3000L)
+        } catch (_: Exception) {}
+
+        enviarKeyEventHardware(KeyEvent.KEYCODE_WAKEUP)
+        handler.postDelayed({ saltarAHdmi1Nativo() }, 1800L)
+        handler.postDelayed({ saltarAHdmi1Nativo() }, 3400L)
+    }
+
+    private fun saltarAHdmi1Nativo() {
+        try {
+            val tvManager = getSystemService(Context.TV_INPUT_SERVICE) as? TvInputManager
+            val listaInputs = tvManager?.tvInputList ?: emptyList()
+
+            val hdmi1 = listaInputs
+                .filter { it.type == TvInputInfo.TYPE_HDMI }
+                .minByOrNull { info ->
+                    val id = info.id
+                    val num = Regex("""[Hh][Dd][Mm][Ii][_\s]?(\d+)|HW(\d+)""")
+                        .find(id)
+                        ?.groupValues
+                        ?.drop(1)
+                        ?.firstOrNull { it.isNotEmpty() }
+                        ?.toIntOrNull() ?: 99
+                    num
+                }
+
+            if (hdmi1 != null) {
+                val uriPassthrough = TvContract.buildChannelUriForPassthroughInput(hdmi1.id)
+                val intentHdmi = Intent(Intent.ACTION_VIEW, uriPassthrough).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                }
+                startActivity(intentHdmi)
+                return
+            }
+        } catch (_: Exception) {
+        }
+        enviarKeyEventHardware(KeyEvent.KEYCODE_TV_INPUT_HDMI_1)
+    }
+
+    private fun enviarKeyEventHardware(keyCode: Int) {
+        hardwareExecutor.execute {
+            try {
+                Instrumentation().sendKeyDownUpSync(keyCode)
+            } catch (_: Exception) {
+                try {
+                    Runtime.getRuntime().exec(arrayOf("input", "keyevent", keyCode.toString()))
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    // ==================== PERSISTENCIA ATÓMICA ====================
+
+    private fun persistirEstado(modo: String, fin: Long, inicioLibre: Long) {
+        getSharedPreferences("ejoc_estado_tv", Context.MODE_PRIVATE).edit()
+            .putString("modo", modo)
+            .putLong("fin", fin)
+            .putLong("inicio_libre", inicioLibre)
+            .apply()
+
+        try {
+            val fFin = File("/sdcard/Download/sala_fin.txt")
+            val fLibre = File("/sdcard/Download/sala_libre.txt")
+            if (fin > 0L) fFin.writeText(fin.toString()) else if (fFin.exists()) fFin.delete()
+            if (inicioLibre > 0L) fLibre.writeText(inicioLibre.toString()) else if (fLibre.exists()) fLibre.delete()
+        } catch (_: Exception) {}
+    }
+
+    private fun restaurarEstadoPersistido() {
+        val prefs = getSharedPreferences("ejoc_estado_tv", Context.MODE_PRIVATE)
+        val modoGuardado = prefs.getString("modo", null)
+        if (modoGuardado != null) {
+            memModo = modoGuardado
+            memFin = prefs.getLong("fin", 0L)
+            memInicioLibre = prefs.getLong("inicio_libre", 0L)
+            return
+        }
+
+        val libreArchivo = leerTimestampLocal("sala_libre.txt")
+        val finArchivo = leerTimestampLocal("sala_fin.txt")
+        val ahoraSeg = System.currentTimeMillis() / 1000L
+        when {
+            libreArchivo > 1700000000L && ahoraSeg >= libreArchivo -> {
+                memModo = "LIBRE"
+                memInicioLibre = libreArchivo
+            }
+            finArchivo > ahoraSeg -> {
+                memModo = "TIMER"
+                memFin = finArchivo
+            }
+            else -> {
+                memModo = "NONE"
+            }
+        }
+    }
+
+    // ==================== LÓGICA VISUAL DE OVERLAY Y BLOQUEO ====================
 
     private fun arrancarBucleSiNecesario() {
         handler.removeCallbacks(bucleVigilancia)
@@ -239,39 +500,24 @@ class OverlayService : Service() {
         }
     }
 
-    private fun tieneSesionActivaEnMemoriaODisco(): Boolean {
+    private fun tieneSesionActiva(): Boolean {
         val ahoraSeg = System.currentTimeMillis() / 1000L
-
-        val inicioLibre = when {
-            memModo == "LIBRE" || memModo == "ESPERA" -> memInicioLibre
-            cacheLibreDisco > 0L -> cacheLibreDisco
-            else -> leerTimestampLocal("sala_libre.txt").also { cacheLibreDisco = it }
-        }
-        if (inicioLibre > 1700000000L && ahoraSeg >= inicioLibre) return true
-
-        val fin = when {
-            memModo == "TIMER" -> memFin
-            cacheFinDisco > 0L -> cacheFinDisco
-            else -> leerTimestampLocal("sala_fin.txt").also { cacheFinDisco = it }
-        }
-        if (fin > 1700000000L && (fin - ahoraSeg) > 0) return true
-
+        if ((memModo == "LIBRE" || memModo == "ESPERA") && memInicioLibre > 1700000000L && ahoraSeg >= memInicioLibre) return true
+        if (memModo == "TIMER" && memFin > 1700000000L && (memFin - ahoraSeg) > 0) return true
         return false
     }
 
     private fun prepararEstadoEnReposo() {
         val ahoraMs = System.currentTimeMillis()
         if (ahoraMs < autorizadoHastaMillis) return
-        if (tieneSesionActivaEnMemoriaODisco()) return
-        // Deja el cartel ya visible en la capa overlay mientras el panel físico está apagado:
-        // en el instante en que el usuario pulse Power en el control, ya está dibujado (0 ms de demora)
+        if (tieneSesionActiva()) return
         activarBloqueoPantalla()
     }
 
     private fun evaluarBloqueoAlEncender() {
         val ahoraMs = System.currentTimeMillis()
         if (ahoraMs < autorizadoHastaMillis) return
-        if (tieneSesionActivaEnMemoriaODisco()) return
+        if (tieneSesionActiva()) return
         activarBloqueoPantalla()
     }
 
@@ -304,8 +550,7 @@ class OverlayService : Service() {
                 audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
                 audioSilenciadoPorBloqueo = false
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun intentarCrearVentanas() {
@@ -327,7 +572,6 @@ class OverlayService : Service() {
         val density = metrics.density
         fun dp(v: Int) = (v * density).toInt()
 
-        // 1. Cartel nativo de tiempo agotado / pantalla bloqueada (70% de la pantalla)
         if (rootBloqueoView == null) {
             try {
                 val frame = FrameLayout(ctx).apply {
@@ -371,9 +615,7 @@ class OverlayService : Service() {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        setMargins(0, 0, 0, dp(22))
-                    }
+                    ).apply { setMargins(0, 0, 0, dp(22)) }
                 }
 
                 val tituloAgotado = TextView(ctx).apply {
@@ -385,9 +627,7 @@ class OverlayService : Service() {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        setMargins(0, 0, 0, dp(14))
-                    }
+                    ).apply { setMargins(0, 0, 0, dp(14)) }
                 }
 
                 val subtituloRenovar = TextView(ctx).apply {
@@ -410,9 +650,7 @@ class OverlayService : Service() {
                             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.CENTER
-                }
+                ).apply { gravity = Gravity.CENTER }
 
                 windowManager.addView(frame, paramsFull)
                 rootBloqueoView = frame
@@ -421,7 +659,6 @@ class OverlayService : Service() {
             }
         }
 
-        // 2. Tarjeta flotante de avisos y tiempos
         if (tarjetaOverlayView == null) {
             try {
                 val fondo = GradientDrawable().apply {
@@ -489,7 +726,7 @@ class OverlayService : Service() {
         }
         val notif = NotificationCompat.Builder(this, channelId)
             .setContentTitle("EjocOverlay Activo")
-            .setContentText("Mostrando avisos de tiempo en pantalla")
+            .setContentText("Servidor local de sala activo")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .build()
         startForeground(301, notif)
@@ -583,15 +820,11 @@ class OverlayService : Service() {
 
         try {
             windowManager.updateViewLayout(tarjeta, params)
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun leerTimestampLocal(nombreArchivo: String): Long {
-        val rutas = listOf(
-            "/data/local/tmp/$nombreArchivo",
-            "/sdcard/Download/$nombreArchivo"
-        )
+        val rutas = listOf("/data/local/tmp/$nombreArchivo", "/sdcard/Download/$nombreArchivo")
         for (ruta in rutas) {
             try {
                 val f = File(ruta)
@@ -599,8 +832,7 @@ class OverlayService : Service() {
                     val v = f.readText().trim().toLongOrNull() ?: 0L
                     if (v > 1700000000L) return v
                 }
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
         return 0L
     }
@@ -611,7 +843,6 @@ class OverlayService : Service() {
         val ahoraMs = System.currentTimeMillis()
         val ahoraSeg = ahoraMs / 1000L
 
-        // 0. Prioridad visual temporal: Alerta de ruido (10 segundos centrado en pantalla)
         if (ahoraMs < ruidoHastaMillis) {
             aplicarLayoutTarjeta(centradoGrande = true)
             txtMensaje?.text = "🔇 MODEREMOS EL RUIDO"
@@ -623,21 +854,7 @@ class OverlayService : Service() {
             aplicarLayoutTarjeta(centradoGrande = false)
         }
 
-        if (ahoraMs - ultimaLecturaDiscoMs >= INTERVALO_DISCO_MS) {
-            cacheLibreDisco = leerTimestampLocal("sala_libre.txt")
-            cacheFinDisco = leerTimestampLocal("sala_fin.txt")
-            ultimaLecturaDiscoMs = ahoraMs
-        }
-
-        // 1. Verificar Tiempo Libre (10 segundos) o Ventana de Espera (Fijo)
-        val inicioLibre = if (cacheLibreDisco > 0L) {
-            cacheLibreDisco
-        } else if (memModo == "LIBRE" || memModo == "ESPERA") {
-            memInicioLibre
-        } else {
-            0L
-        }
-
+        val inicioLibre = if (memModo == "LIBRE" || memModo == "ESPERA") memInicioLibre else 0L
         if (inicioLibre > 1700000000L && ahoraSeg >= inicioLibre) {
             if (bloqueoPantallaActivo) desactivarBloqueoPantalla()
             ultimoFinRegistrado = 0L
@@ -676,15 +893,7 @@ class OverlayService : Service() {
             ultimoLibreRegistrado = 0L
         }
 
-        // 2. Verificar Temporizador normal (5s al agregar + permanente en alerta 2 min)
-        val fin = if (cacheFinDisco > 0L) {
-            cacheFinDisco
-        } else if (memModo == "TIMER") {
-            memFin
-        } else {
-            0L
-        }
-
+        val fin = if (memModo == "TIMER") memFin else 0L
         val restante = (fin - ahoraSeg).toInt()
         if (fin > 1700000000L && restante > 0) {
             if (bloqueoPantallaActivo) desactivarBloqueoPantalla()
@@ -717,10 +926,14 @@ class OverlayService : Service() {
             if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
             return EstadoTick.VISIBLE_1S
         } else {
+            if (memModo == "TIMER" && fin > 0L && restante <= 0) {
+                memModo = "NONE"
+                memFin = 0L
+                persistirEstado("NONE", 0L, 0L)
+            }
             ultimoFinRegistrado = 0L
         }
 
-        // 3. Sin sesión activa ni alertas: ocultar tarjeta flotante y detener el bucle (0% CPU)
         if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
         if (bloqueoPantallaActivo && rootBloqueoView?.visibility != View.VISIBLE) {
             rootBloqueoView?.visibility = View.VISIBLE
@@ -729,6 +942,8 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        servidorHttp?.detener()
+        hardwareExecutor.shutdownNow()
         try {
             if (::displayManager.isInitialized) {
                 displayManager.unregisterDisplayListener(displayListener)
@@ -738,12 +953,8 @@ class OverlayService : Service() {
         silenciarAudioTv(false)
         handler.removeCallbacks(bucleVigilancia)
         bucleActivo = false
-        rootBloqueoView?.let {
-            try { windowManager.removeView(it) } catch (_: Exception) {}
-        }
-        tarjetaOverlayView?.let {
-            try { windowManager.removeView(it) } catch (_: Exception) {}
-        }
+        rootBloqueoView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        tarjetaOverlayView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         super.onDestroy()
     }
 
