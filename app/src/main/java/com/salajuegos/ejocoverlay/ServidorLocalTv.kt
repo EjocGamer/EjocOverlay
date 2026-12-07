@@ -1,132 +1,118 @@
 package com.salajuegos.ejocoverlay
 
-import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.nio.charset.StandardCharsets
+import java.net.URLDecoder
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
-class ServidorLocalTv(
+class ServidorTvHttp(
     private val puerto: Int = 8765,
-    private val manejarPeticion: (ruta: String, metodo: String, body: JSONObject) -> JSONObject
+    private val procesarComando: (accion: String, parametros: Map<String, String>) -> String
 ) {
-    private val activo = AtomicBoolean(false)
+    @Volatile
+    private var activo = false
     private var serverSocket: ServerSocket? = null
-    private val pool = Executors.newFixedThreadPool(4)
-    private var hiloAceptador: Thread? = null
+    private val poolHilos = Executors.newCachedThreadPool()
 
     fun iniciar() {
-        if (activo.getAndSet(true)) return
-        hiloAceptador = Thread({
-            while (activo.get()) {
+        if (activo) return
+        activo = true
+        Thread({
+            while (activo) {
                 try {
                     val srv = ServerSocket().apply {
                         reuseAddress = true
-                        bind(InetSocketAddress("0.0.0.0", puerto), 16)
+                        bind(InetSocketAddress(puerto), 50)
                     }
                     serverSocket = srv
 
-                    while (activo.get() && !srv.isClosed) {
+                    while (activo && !srv.isClosed) {
                         val cliente = srv.accept()
-                        pool.execute { atenderCliente(cliente) }
+                        cliente.tcpNoDelay = true
+                        cliente.soTimeout = 3000 // Evita que un socket colgado bloquee hilos
+                        poolHilos.execute { atenderCliente(cliente) }
                     }
                 } catch (_: Exception) {
-                    if (activo.get()) {
+                    if (activo) {
                         try { Thread.sleep(1000) } catch (_: InterruptedException) {}
                     }
+                } finally {
+                    cerrarServerSocketSeguro()
                 }
             }
-        }, "EjocHttpServer").apply {
-            isDaemon = true
-            start()
-        }
-    }
-
-    fun detener() {
-        activo.set(false)
-        try { serverSocket?.close() } catch (_: Exception) {}
-        serverSocket = null
-        pool.shutdownNow()
+        }, "HiloServidorTvHttp").start()
     }
 
     private fun atenderCliente(socket: Socket) {
         try {
-            socket.tcpNoDelay = true
-            socket.soTimeout = 1500
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            val lineaPeticion = reader.readLine() ?: return
 
-            val input = BufferedInputStream(socket.getInputStream())
-            val headerBuffer = ByteArrayOutputStream()
-            var estadoFinHeader = 0
-
-            while (true) {
-                val b = input.read()
-                if (b == -1) return
-                headerBuffer.write(b)
-                if (headerBuffer.size() > 8192) return
-
-                estadoFinHeader = when {
-                    estadoFinHeader == 0 && b == '\r'.code -> 1
-                    estadoFinHeader == 1 && b == '\n'.code -> 2
-                    estadoFinHeader == 2 && b == '\r'.code -> 3
-                    estadoFinHeader == 3 && b == '\n'.code -> 4
-                    b == '\r'.code -> 1
-                    else -> 0
-                }
-                if (estadoFinHeader == 4) break
+            // Consumir cabeceras HTTP hasta la línea vacía para liberar el buffer TCP
+            var header: String?
+            while (reader.readLine().also { header = it } != null && header!!.isNotEmpty()) {
+                // Descartar cabeceras
             }
 
-            val rawHeaders = headerBuffer.toString(StandardCharsets.UTF_8.name())
-            val lineas = rawHeaders.split("\r\n")
-            val primeraLinea = lineas.firstOrNull()?.split(" ") ?: return
-            if (primeraLinea.size < 2) return
+            val partes = lineaPeticion.split(" ")
+            val rutaCompleta = if (partes.size >= 2) partes[1] else "/estado"
+            val (ruta, params) = parsearRutaYParametros(rutaCompleta)
 
-            val metodo = primeraLinea[0].uppercase()
-            val ruta = primeraLinea[1].substringBefore("?")
-
-            var contentLength = 0
-            for (i in 1 until lineas.size) {
-                val linea = lineas[i]
-                if (linea.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = linea.substringAfter(":").trim().toIntOrNull() ?: 0
-                }
+            val accion = when {
+                ruta.startsWith("/estado") -> "ESTADO"
+                ruta.startsWith("/accion") -> (params["tipo"] ?: "ESTADO").uppercase()
+                else -> "ESTADO"
             }
 
-            val bodyJson = if (contentLength in 1..16384) {
-                val bodyBytes = ByteArray(contentLength)
-                var leidos = 0
-                while (leidos < contentLength) {
-                    val n = input.read(bodyBytes, leidos, contentLength - leidos)
-                    if (n <= 0) break
-                    leidos += n
-                }
-                val textoBody = String(bodyBytes, 0, leidos, StandardCharsets.UTF_8)
-                try { JSONObject(textoBody) } catch (_: Exception) { JSONObject() }
-            } else {
-                JSONObject()
-            }
+            val jsonRespuesta = procesarComando(accion, params)
+            val bytesJson = jsonRespuesta.toByteArray(Charsets.UTF_8)
 
-            val respuestaJson = manejarPeticion(ruta, metodo, bodyJson)
-            val payload = respuestaJson.toString().toByteArray(StandardCharsets.UTF_8)
-
-            val respuestaHttp = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: application/json; charset=utf-8\r\n")
-                append("Content-Length: ${payload.size}\r\n")
-                append("Connection: close\r\n")
-                append("\r\n")
-            }.toByteArray(StandardCharsets.UTF_8)
-
-            val out = socket.getOutputStream()
-            out.write(respuestaHttp)
-            out.write(payload)
-            out.flush()
+            val writer = PrintWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), false)
+            writer.print("HTTP/1.1 200 OK\r\n")
+            writer.print("Content-Type: application/json; charset=utf-8\r\n")
+            writer.print("Content-Length: ${bytesJson.size}\r\n")
+            writer.print("Connection: close\r\n\r\n")
+            writer.print(jsonRespuesta)
+            writer.flush()
         } catch (_: Exception) {
+            // Ignorar cortes abruptos del cliente sin afectar otros hilos
         } finally {
             try { socket.close() } catch (_: Exception) {}
         }
+    }
+
+    private fun parsearRutaYParametros(rutaCompleta: String): Pair<String, Map<String, String>> {
+        val idx = rutaCompleta.indexOf('?')
+        if (idx == -1) return rutaCompleta to emptyMap()
+
+        val ruta = rutaCompleta.substring(0, idx)
+        val query = rutaCompleta.substring(idx + 1)
+        val mapa = mutableMapOf<String, String>()
+
+        query.split("&").forEach { par ->
+            val kv = par.split("=", limit = 2)
+            if (kv.size == 2) {
+                val k = URLDecoder.decode(kv[0], "UTF-8")
+                val v = URLDecoder.decode(kv[1], "UTF-8")
+                mapa[k] = v
+            }
+        }
+        return ruta to mapa
+    }
+
+    fun detener() {
+        activo = false
+        cerrarServerSocketSeguro()
+        poolHilos.shutdownNow()
+    }
+
+    private fun cerrarServerSocketSeguro() {
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
     }
 }
