@@ -17,6 +17,7 @@ import android.media.AudioManager
 import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -42,6 +43,9 @@ class OverlayService : Service() {
     private lateinit var displayManager: DisplayManager
     private var servidorHttp: ServidorLocalTv? = null
     private val hardwareExecutor = Executors.newSingleThreadExecutor()
+
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var wifiHighPerfLock: WifiManager.WifiLock? = null
 
     private var rootBloqueoView: FrameLayout? = null
     private var tarjetaOverlayView: LinearLayout? = null
@@ -135,6 +139,7 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         iniciarNotificacionServicio()
+        adquirirBloqueosRedYHardware()
         intentarCrearVentanas()
         restaurarEstadoPersistido()
 
@@ -160,6 +165,40 @@ class OverlayService : Service() {
         arrancarBucleSiNecesario()
     }
 
+    private fun adquirirBloqueosRedYHardware() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EjocOverlay::CpuLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            wifiHighPerfLock = wm.createWifiLock(
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                "EjocOverlay::WifiHighPerfLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun liberarBloqueosRedYHardware() {
+        try {
+            if (wifiHighPerfLock?.isHeld == true) wifiHighPerfLock?.release()
+        } catch (_: Exception) {}
+        wifiHighPerfLock = null
+
+        try {
+            if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
+        } catch (_: Exception) {}
+        cpuWakeLock = null
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         intentarCrearVentanas()
 
@@ -176,7 +215,7 @@ class OverlayService : Service() {
     // ==================== MOTOR DE COMANDOS HTTP / JSON ====================
 
     private fun procesarPeticionHttp(ruta: String, metodo: String, body: JSONObject): JSONObject {
-        if (metodo == "POST" || ruta == "/accion") {
+        if (metodo == "POST" || ruta.startsWith("/accion")) {
             val accion = body.optString("accion", "").uppercase()
             val minutos = body.optInt("minutos", 0)
             val ts = body.optLong("ts", 0L)
@@ -350,42 +389,13 @@ class OverlayService : Service() {
     // ==================== CONTROL NATIVO DE HARDWARE EN EL TV ====================
 
     private fun ajustarVolumenNativo(subir: Boolean) {
-    try {
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-        audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
-    } catch (_: Exception) {
-    }
-}
-
-    private fun establecerVolumenNativo(porcentaje: Int) {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
-            } else {
-                0
-            }
-            val nivelDestino = (minVol + ((porcentaje / 100f) * (maxVol - minVol))).toInt().coerceIn(minVol, maxVol)
-            val nivelAntes = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nivelDestino, AudioManager.FLAG_SHOW_UI)
-
-            val nivelDespues = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (nivelDespues == nivelAntes && nivelDestino != nivelAntes) {
-                val diferencia = nivelDestino - nivelAntes
-                val direccion = if (diferencia > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                val pasos = kotlin.math.abs(diferencia).coerceAtMost(maxVol)
-                repeat(pasos) { idx ->
-                    val flag = if (idx == pasos - 1) AudioManager.FLAG_SHOW_UI else 0
-                    audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, flag)
-                }
-            }
+            val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
         } catch (_: Exception) {
         }
     }
-
 
     private fun alternarMuteNativo() {
         try {
@@ -970,6 +980,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         servidorHttp?.detener()
+        liberarBloqueosRedYHardware()
         hardwareExecutor.shutdownNow()
         try {
             if (::displayManager.isInitialized) {
