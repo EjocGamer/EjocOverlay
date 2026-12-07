@@ -17,6 +17,7 @@ import android.media.AudioManager
 import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -35,6 +36,9 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 
 class OverlayService : Service() {
@@ -60,8 +64,8 @@ class OverlayService : Service() {
     private var ocultarEnMillis: Long = 0L
     private var ruidoHastaMillis: Long = 0L
     private var modoBannerGrande: Boolean = false
+    private var urlOtaPendiente: String = ""
 
-    // Estado autoritativo en memoria: "TIMER", "LIBRE", "ESPERA", "NONE"
     @Volatile private var memModo: String = "NONE"
     @Volatile private var memFin: Long = 0L
     @Volatile private var memInicioLibre: Long = 0L
@@ -219,6 +223,9 @@ class OverlayService : Service() {
             val accion = body.optString("accion", "").uppercase()
             val minutos = body.optInt("minutos", 0)
             val ts = body.optLong("ts", 0L)
+            if (body.has("url")) {
+                urlOtaPendiente = body.optString("url", "")
+            }
 
             if (accion.isNotEmpty()) {
                 aplicarAccionEstado(accion, ts, minutos)
@@ -316,6 +323,11 @@ class OverlayService : Service() {
             "MUTE" -> {
                 alternarMuteNativo()
             }
+            "ACTUALIZAR_OTA" -> {
+                if (urlOtaPendiente.isNotBlank()) {
+                    descargarEInstalarOtaEnTv(urlOtaPendiente)
+                }
+            }
             "APAGAR" -> {
                 ruidoHastaMillis = 0L
                 memModo = "NONE"
@@ -386,15 +398,17 @@ class OverlayService : Service() {
         }
     }
 
-    // ==================== CONTROL NATIVO DE HARDWARE EN EL TV ====================
+    // ==================== CONTROL NATIVO DE HARDWARE Y OTA EN EL TV ====================
 
     private fun ajustarVolumenNativo(subir: Boolean) {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, AudioManager.FLAG_SHOW_UI)
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
+
+        val key = if (subir) KeyEvent.KEYCODE_VOLUME_UP else KeyEvent.KEYCODE_VOLUME_DOWN
+        enviarKeyEventHardware(key)
     }
 
     private fun alternarMuteNativo() {
@@ -409,6 +423,48 @@ class OverlayService : Service() {
             }
         } catch (_: Exception) {
             enviarKeyEventHardware(KeyEvent.KEYCODE_VOLUME_MUTE)
+        }
+    }
+
+    private fun descargarEInstalarOtaEnTv(urlApk: String) {
+        hardwareExecutor.execute {
+            try {
+                val archivoDestino = File("/sdcard/Download/ejoc_overlay_update.apk")
+                if (archivoDestino.exists()) archivoDestino.delete()
+
+                val conn = (URL(urlApk).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 10000
+                    readTimeout = 25000
+                    setRequestProperty("User-Agent", "EjocOverlay-TV")
+                }
+
+                if (conn.responseCode == 200) {
+                    conn.inputStream.use { input ->
+                        FileOutputStream(archivoDestino).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    conn.disconnect()
+
+                    if (archivoDestino.exists() && archivoDestino.length() > 100_000L) {
+                        val proc = Runtime.getRuntime().exec(
+                            arrayOf("pm", "install", "-r", "-g", archivoDestino.absolutePath)
+                        )
+                        val exitCode = proc.waitFor()
+                        if (exitCode != 0) {
+                            val intentInstall = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(
+                                    Uri.fromFile(archivoDestino),
+                                    "application/vnd.android.package-archive"
+                                )
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intentInstall)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
         }
     }
 
