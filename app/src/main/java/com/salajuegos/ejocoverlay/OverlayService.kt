@@ -392,7 +392,7 @@ class OverlayService : Service() {
         try {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val direccion = if (subir) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, 0)
+            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direccion, AudioManager.FLAG_SHOW_UI)
         } catch (_: Exception) {
         }
     }
