@@ -1,18 +1,16 @@
 package com.salajuegos.ejocoverlay
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.io.PrintWriter
+import org.json.JSONObject
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.Executors
 
-class ServidorTvHttp(
+class ServidorLocalTv(
     private val puerto: Int = 8765,
-    private val procesarComando: (accion: String, parametros: Map<String, String>) -> String
+    private val procesarPeticion: (ruta: String, metodo: String, body: JSONObject) -> JSONObject
 ) {
     @Volatile
     private var activo = false
@@ -45,45 +43,95 @@ class ServidorTvHttp(
                     cerrarServerSocketSeguro()
                 }
             }
-        }, "HiloServidorTvHttp").start()
+        }, "HiloServidorLocalTv").start()
     }
 
     private fun atenderCliente(socket: Socket) {
         try {
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-            val lineaPeticion = reader.readLine() ?: return
+            val input = socket.getInputStream()
+            val lineaPeticion = leerLineaCrLf(input) ?: return
 
-            // Consumir cabeceras HTTP hasta la línea vacía para liberar el buffer TCP
-            var header: String?
-            while (reader.readLine().also { header = it } != null && header!!.isNotEmpty()) {
-                // Descartar cabeceras
+            var contentLength = 0
+            while (true) {
+                val header = leerLineaCrLf(input) ?: break
+                if (header.isEmpty()) break
+                if (header.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = header.substringAfter(":").trim().toIntOrNull() ?: 0
+                }
             }
 
             val partes = lineaPeticion.split(" ")
+            val metodo = if (partes.isNotEmpty()) partes[0].uppercase() else "GET"
             val rutaCompleta = if (partes.size >= 2) partes[1] else "/estado"
             val (ruta, params) = parsearRutaYParametros(rutaCompleta)
 
-            val accion = when {
-                ruta.startsWith("/estado") -> "ESTADO"
-                ruta.startsWith("/accion") -> (params["tipo"] ?: "ESTADO").uppercase()
-                else -> "ESTADO"
+            val bodyJson = JSONObject()
+            params.forEach { (k, v) -> bodyJson.put(k, v) }
+            if (params.containsKey("tipo") && !bodyJson.has("accion")) {
+                bodyJson.put("accion", params["tipo"])
+            }
+            if (params.containsKey("minutos")) {
+                params["minutos"]?.toIntOrNull()?.let { bodyJson.put("minutos", it) }
+            }
+            if (params.containsKey("ts")) {
+                params["ts"]?.toLongOrNull()?.let { bodyJson.put("ts", it) }
             }
 
-            val jsonRespuesta = procesarComando(accion, params)
-            val bytesJson = jsonRespuesta.toByteArray(Charsets.UTF_8)
+            if (contentLength > 0 && contentLength <= 65536) {
+                val buffer = ByteArray(contentLength)
+                var leidos = 0
+                while (leidos < contentLength) {
+                    val n = input.read(buffer, leidos, contentLength - leidos)
+                    if (n <= 0) break
+                    leidos += n
+                }
+                if (leidos > 0) {
+                    val textoBody = String(buffer, 0, leidos, Charsets.UTF_8).trim()
+                    if (textoBody.startsWith("{")) {
+                        try {
+                            val jsonRecibido = JSONObject(textoBody)
+                            val keys = jsonRecibido.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                bodyJson.put(k, jsonRecibido.get(k))
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
 
-            val writer = PrintWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), false)
-            writer.print("HTTP/1.1 200 OK\r\n")
-            writer.print("Content-Type: application/json; charset=utf-8\r\n")
-            writer.print("Content-Length: ${bytesJson.size}\r\n")
-            writer.print("Connection: close\r\n\r\n")
-            writer.print(jsonRespuesta)
-            writer.flush()
+            val respuestaObj = procesarPeticion(ruta, metodo, bodyJson)
+            val bytesJson = respuestaObj.toString().toByteArray(Charsets.UTF_8)
+
+            val cabeceras = (
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: ${bytesJson.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray(Charsets.UTF_8)
+
+            val out = socket.getOutputStream()
+            out.write(cabeceras)
+            out.write(bytesJson)
+            out.flush()
         } catch (_: Exception) {
             // Ignorar cortes abruptos del cliente sin afectar otros hilos
         } finally {
             try { socket.close() } catch (_: Exception) {}
         }
+    }
+
+    private fun leerLineaCrLf(input: InputStream): String? {
+        val sb = StringBuilder()
+        var leyoAlgo = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (leyoAlgo) sb.toString() else null
+            leyoAlgo = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+        }
+        return sb.toString()
     }
 
     private fun parsearRutaYParametros(rutaCompleta: String): Pair<String, Map<String, String>> {
