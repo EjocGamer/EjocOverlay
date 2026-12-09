@@ -402,13 +402,9 @@ class OverlayService : Service() {
     // ==================== CONTROL NATIVO DE HARDWARE Y OTA EN EL TV ====================
 
     private fun apagarTvFisicamente() {
-        // 1. Pre-armar bloqueo y silencio en caso de que alguien encienda el TV manualmente luego
         prepararEstadoEnReposo()
-
-        // 2. Enviar KEYCODE_SLEEP (apagado estricto, nunca enciende por error)
         enviarKeyEventHardware(KeyEvent.KEYCODE_SLEEP)
 
-        // 3. Si a los 900 ms la pantalla sigue encendida (modelos que solo aceptan POWER), enviar KEYCODE_POWER
         handler.postDelayed({
             if (obtenerEstadoDisplayPrincipal() == Display.STATE_ON && !tieneSesionActiva()) {
                 enviarKeyEventHardware(KeyEvent.KEYCODE_POWER)
@@ -478,7 +474,7 @@ class OverlayService : Service() {
 
                     if (archivoDestino.exists() && archivoDestino.length() > 100_000L) {
                         otaEstado = "DESCARGADO"
-                        otaDetalle = "APK listo (${archivoDestino.length() / 1024} KB)"
+                        otaDetalle = "${archivoDestino.length() / 1024} KB"
                     } else {
                         otaEstado = "ERROR"
                         otaDetalle = "Archivo incompleto"
@@ -539,8 +535,7 @@ class OverlayService : Service() {
                 startActivity(intentHdmi)
                 return
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
         enviarKeyEventHardware(KeyEvent.KEYCODE_TV_INPUT_HDMI_1)
     }
 
@@ -548,11 +543,7 @@ class OverlayService : Service() {
         hardwareExecutor.execute {
             try {
                 Instrumentation().sendKeyDownUpSync(keyCode)
-            } catch (_: Exception) {
-                try {
-                    Runtime.getRuntime().exec(arrayOf("input", "keyevent", keyCode.toString()))
-                } catch (_: Exception) {}
-            }
+            } catch (_: Exception) {}
         }
     }
 
@@ -564,41 +555,13 @@ class OverlayService : Service() {
             .putLong("fin", fin)
             .putLong("inicio_libre", inicioLibre)
             .apply()
-
-        try {
-            val fFin = File("/sdcard/Download/sala_fin.txt")
-            val fLibre = File("/sdcard/Download/sala_libre.txt")
-            if (fin > 0L) fFin.writeText(fin.toString()) else if (fFin.exists()) fFin.delete()
-            if (inicioLibre > 0L) fLibre.writeText(inicioLibre.toString()) else if (fLibre.exists()) fLibre.delete()
-        } catch (_: Exception) {}
     }
 
     private fun restaurarEstadoPersistido() {
         val prefs = getSharedPreferences("ejoc_estado_tv", Context.MODE_PRIVATE)
-        val modoGuardado = prefs.getString("modo", null)
-        if (modoGuardado != null) {
-            memModo = modoGuardado
-            memFin = prefs.getLong("fin", 0L)
-            memInicioLibre = prefs.getLong("inicio_libre", 0L)
-            return
-        }
-
-        val libreArchivo = leerTimestampLocal("sala_libre.txt")
-        val finArchivo = leerTimestampLocal("sala_fin.txt")
-        val ahoraSeg = System.currentTimeMillis() / 1000L
-        when {
-            libreArchivo > 1700000000L && ahoraSeg >= libreArchivo -> {
-                memModo = "LIBRE"
-                memInicioLibre = libreArchivo
-            }
-            finArchivo > ahoraSeg -> {
-                memModo = "TIMER"
-                memFin = finArchivo
-            }
-            else -> {
-                memModo = "NONE"
-            }
-        }
+        memModo = prefs.getString("modo", "NONE") ?: "NONE"
+        memFin = prefs.getLong("fin", 0L)
+        memInicioLibre = prefs.getLong("inicio_libre", 0L)
     }
 
     // ==================== LÓGICA VISUAL DE OVERLAY Y BLOQUEO ====================
@@ -945,20 +908,6 @@ class OverlayService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun leerTimestampLocal(nombreArchivo: String): Long {
-        val rutas = listOf("/data/local/tmp/$nombreArchivo", "/sdcard/Download/$nombreArchivo")
-        for (ruta in rutas) {
-            try {
-                val f = File(ruta)
-                if (f.exists() && f.canRead()) {
-                    val v = f.readText().trim().toLongOrNull() ?: 0L
-                    if (v > 1700000000L) return v
-                }
-            } catch (_: Exception) {}
-        }
-        return 0L
-    }
-
     private fun procesarTickActivo(): EstadoTick {
         intentarCrearVentanas()
         val tarjeta = tarjetaOverlayView ?: return EstadoTick.REPOSO_DETENER
@@ -1048,7 +997,6 @@ class OverlayService : Service() {
             if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
             return EstadoTick.VISIBLE_1S
         } else if (memModo == "TIMER" && fin > 0L && restante <= 0) {
-            // Al llegar a 0: apagar el TV físicamente de inmediato y dejar el bloqueo/silencio armado por si lo encienden manualmente
             memModo = "NONE"
             memFin = 0L
             ultimoFinRegistrado = 0L
