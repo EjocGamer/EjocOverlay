@@ -37,6 +37,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.NetworkInterface
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -71,6 +72,9 @@ class OverlayService : Service() {
     @Volatile private var memModo: String = "NONE"
     @Volatile private var memFin: Long = 0L
     @Volatile private var memInicioLibre: Long = 0L
+
+    @Volatile private var hdmi1UriDetectada: String = ""
+    @Volatile private var macDispositivo: String = ""
 
     private var estiloActual: String = "INICIAL"
 
@@ -146,6 +150,7 @@ class OverlayService : Service() {
         super.onCreate()
         iniciarNotificacionServicio()
         adquirirBloqueosRedYHardware()
+        detectarAdnHardwareTv()
         intentarCrearVentanas()
         restaurarEstadoPersistido()
 
@@ -169,6 +174,44 @@ class OverlayService : Service() {
         }.also { it.iniciar() }
 
         arrancarBucleSiNecesario()
+    }
+
+    private fun detectarAdnHardwareTv() {
+        // 1. Detectar URI exacta de HDMI 1 mediante TvInputManager (soporta Realtek, MediaTek, Amlogic)
+        try {
+            val tvManager = getSystemService(Context.TV_INPUT_SERVICE) as? TvInputManager
+            val listaInputs = tvManager?.tvInputList ?: emptyList()
+
+            val hdmi1 = listaInputs
+                .filter { it.type == TvInputInfo.TYPE_HDMI }
+                .minByOrNull { info ->
+                    val id = info.id
+                    Regex("""[Hh][Dd][Mm][Ii][_\s]?(\d+)|HW(\d+)""")
+                        .find(id)
+                        ?.groupValues
+                        ?.drop(1)
+                        ?.firstOrNull { it.isNotEmpty() }
+                        ?.toIntOrNull() ?: 99
+                }
+
+            if (hdmi1 != null) {
+                hdmi1UriDetectada = TvContract.buildChannelUriForPassthroughInput(hdmi1.id).toString()
+            }
+        } catch (_: Exception) {}
+
+        // 2. Detectar dirección MAC de interfaz activa (wlan0 / eth0) para Wake-on-LAN
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (nif.isLoopback || !nif.isUp) continue
+                val hw = nif.hardwareAddress ?: continue
+                if (hw.size == 6) {
+                    macDispositivo = hw.joinToString(":") { "%02X".format(it) }
+                    break
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun adquirirBloqueosRedYHardware() {
@@ -308,11 +351,8 @@ class OverlayService : Service() {
                 autorizadoHastaMillis = System.currentTimeMillis() + 25000L
                 handler.post {
                     desactivarBloqueoPantalla()
-                    despertarYCambiarHdmi1()
+                    despertarPantallaRapido()
                 }
-            }
-            "HDMI1" -> {
-                handler.post { saltarAHdmi1Nativo() }
             }
             "VOL_UP" -> {
                 ajustarVolumenNativo(subir = true)
@@ -386,6 +426,10 @@ class OverlayService : Service() {
             audioSilenciadoPorBloqueo
         }
 
+        if (hdmi1UriDetectada.isBlank()) {
+            detectarAdnHardwareTv()
+        }
+
         return JSONObject().apply {
             put("ok", true)
             put("encendida", pantallaOn)
@@ -395,6 +439,8 @@ class OverlayService : Service() {
             put("bloqueoVisible", bloqueoPantallaActivo)
             put("otaEstado", otaEstado)
             put("otaDetalle", otaDetalle)
+            put("hdmiUri", hdmi1UriDetectada)
+            put("mac", macDispositivo)
             put("serverTs", ahoraSeg)
         }
     }
@@ -501,42 +547,6 @@ class OverlayService : Service() {
             wl.acquire(3000L)
         } catch (_: Exception) {}
         enviarKeyEventHardware(KeyEvent.KEYCODE_WAKEUP)
-    }
-
-    private fun despertarYCambiarHdmi1() {
-        despertarPantallaRapido()
-        handler.postDelayed({ saltarAHdmi1Nativo() }, 1600L)
-        handler.postDelayed({ saltarAHdmi1Nativo() }, 3200L)
-    }
-
-    private fun saltarAHdmi1Nativo() {
-        try {
-            val tvManager = getSystemService(Context.TV_INPUT_SERVICE) as? TvInputManager
-            val listaInputs = tvManager?.tvInputList ?: emptyList()
-
-            val hdmi1 = listaInputs
-                .filter { it.type == TvInputInfo.TYPE_HDMI }
-                .minByOrNull { info ->
-                    val id = info.id
-                    val num = Regex("""[Hh][Dd][Mm][Ii][_\s]?(\d+)|HW(\d+)""")
-                        .find(id)
-                        ?.groupValues
-                        ?.drop(1)
-                        ?.firstOrNull { it.isNotEmpty() }
-                        ?.toIntOrNull() ?: 99
-                    num
-                }
-
-            if (hdmi1 != null) {
-                val uriPassthrough = TvContract.buildChannelUriForPassthroughInput(hdmi1.id)
-                val intentHdmi = Intent(Intent.ACTION_VIEW, uriPassthrough).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                }
-                startActivity(intentHdmi)
-                return
-            }
-        } catch (_: Exception) {}
-        enviarKeyEventHardware(KeyEvent.KEYCODE_TV_INPUT_HDMI_1)
     }
 
     private fun enviarKeyEventHardware(keyCode: Int) {
