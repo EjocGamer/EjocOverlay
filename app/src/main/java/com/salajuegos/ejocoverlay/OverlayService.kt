@@ -17,7 +17,6 @@ import android.media.AudioManager
 import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
-import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -66,6 +65,9 @@ class OverlayService : Service() {
     private var modoBannerGrande: Boolean = false
     private var urlOtaPendiente: String = ""
 
+    @Volatile private var otaEstado: String = "IDLE"
+    @Volatile private var otaDetalle: String = ""
+
     @Volatile private var memModo: String = "NONE"
     @Volatile private var memFin: Long = 0L
     @Volatile private var memInicioLibre: Long = 0L
@@ -81,7 +83,7 @@ class OverlayService : Service() {
     private val DURACION_LIBRE_MS = 10000L
     private val DURACION_RUIDO_MS = 10000L
     private val INTERVALO_VISIBLE_MS = 1000L
-    private val INTERVALO_SEGUNDO_PLANO_MS = 5000L
+    private val INTERVALO_SEGUNDO_PLANO_MS = 3000L
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
@@ -123,7 +125,7 @@ class OverlayService : Service() {
                     bucleActivo = true
                     handler.postDelayed(this, INTERVALO_VISIBLE_MS)
                 }
-                EstadoTick.SESION_OCULTA_5S -> {
+                EstadoTick.SESION_OCULTA_3S -> {
                     bucleActivo = true
                     handler.postDelayed(this, INTERVALO_SEGUNDO_PLANO_MS)
                 }
@@ -136,7 +138,7 @@ class OverlayService : Service() {
 
     private enum class EstadoTick {
         VISIBLE_1S,
-        SESION_OCULTA_5S,
+        SESION_OCULTA_3S,
         REPOSO_DETENER
     }
 
@@ -192,14 +194,9 @@ class OverlayService : Service() {
     }
 
     private fun liberarBloqueosRedYHardware() {
-        try {
-            if (wifiHighPerfLock?.isHeld == true) wifiHighPerfLock?.release()
-        } catch (_: Exception) {}
+        try { if (wifiHighPerfLock?.isHeld == true) wifiHighPerfLock?.release() } catch (_: Exception) {}
         wifiHighPerfLock = null
-
-        try {
-            if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release()
-        } catch (_: Exception) {}
+        try { if (cpuWakeLock?.isHeld == true) cpuWakeLock?.release() } catch (_: Exception) {}
         cpuWakeLock = null
     }
 
@@ -240,7 +237,7 @@ class OverlayService : Service() {
         when (accion) {
             "TIMER" -> {
                 val finFinal = if (tsExplicito > 1700000000L) tsExplicito else (ahoraSeg + (minutos * 60L))
-                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                autorizadoHastaMillis = System.currentTimeMillis() + 15000L
                 memModo = "TIMER"
                 memFin = finFinal
                 memInicioLibre = 0L
@@ -248,6 +245,7 @@ class OverlayService : Service() {
                 persistirEstado("TIMER", finFinal, 0L)
                 handler.post {
                     desactivarBloqueoPantalla()
+                    if (obtenerEstadoDisplayPrincipal() != Display.STATE_ON) despertarPantallaRapido()
                     arrancarBucleSiNecesario()
                 }
             }
@@ -261,7 +259,7 @@ class OverlayService : Service() {
                 val totalSeg = (baseSeg + (minutos * 60L) - segYaJugadosEnLibre).coerceAtLeast(0L)
                 val nuevoFin = ahoraSeg + totalSeg
 
-                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                autorizadoHastaMillis = System.currentTimeMillis() + 15000L
                 memModo = "TIMER"
                 memFin = nuevoFin
                 memInicioLibre = 0L
@@ -269,12 +267,13 @@ class OverlayService : Service() {
                 persistirEstado("TIMER", nuevoFin, 0L)
                 handler.post {
                     desactivarBloqueoPantalla()
+                    if (obtenerEstadoDisplayPrincipal() != Display.STATE_ON) despertarPantallaRapido()
                     arrancarBucleSiNecesario()
                 }
             }
             "LIBRE" -> {
                 val inicio = if (tsExplicito > 1700000000L) tsExplicito else ahoraSeg
-                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                autorizadoHastaMillis = System.currentTimeMillis() + 15000L
                 memModo = "LIBRE"
                 memInicioLibre = inicio
                 memFin = 0L
@@ -284,12 +283,13 @@ class OverlayService : Service() {
                 persistirEstado("LIBRE", 0L, inicio)
                 handler.post {
                     desactivarBloqueoPantalla()
+                    if (obtenerEstadoDisplayPrincipal() != Display.STATE_ON) despertarPantallaRapido()
                     arrancarBucleSiNecesario()
                 }
             }
             "ESPERA" -> {
                 val inicio = if (tsExplicito > 1700000000L) tsExplicito else ahoraSeg
-                autorizadoHastaMillis = System.currentTimeMillis() + 10000L
+                autorizadoHastaMillis = System.currentTimeMillis() + 15000L
                 memModo = "ESPERA"
                 memInicioLibre = inicio
                 memFin = 0L
@@ -324,8 +324,8 @@ class OverlayService : Service() {
                 alternarMuteNativo()
             }
             "ACTUALIZAR_OTA" -> {
-                if (urlOtaPendiente.isNotBlank()) {
-                    descargarEInstalarOtaEnTv(urlOtaPendiente)
+                if (urlOtaPendiente.isNotBlank() && otaEstado != "DESCARGANDO") {
+                    descargarOtaEnTv(urlOtaPendiente)
                 }
             }
             "APAGAR" -> {
@@ -337,9 +337,8 @@ class OverlayService : Service() {
                 ultimoLibreRegistrado = 0L
                 persistirEstado("NONE", 0L, 0L)
                 handler.post {
-                    desactivarBloqueoPantalla()
-                    arrancarBucleSiNecesario()
-                    enviarKeyEventHardware(KeyEvent.KEYCODE_POWER)
+                    tarjetaOverlayView?.visibility = View.GONE
+                    apagarTvFisicamente()
                 }
             }
             "CLEAR" -> {
@@ -394,11 +393,28 @@ class OverlayService : Service() {
             put("segundos", segundosValor)
             put("mute", muteado)
             put("bloqueoVisible", bloqueoPantallaActivo)
+            put("otaEstado", otaEstado)
+            put("otaDetalle", otaDetalle)
             put("serverTs", ahoraSeg)
         }
     }
 
     // ==================== CONTROL NATIVO DE HARDWARE Y OTA EN EL TV ====================
+
+    private fun apagarTvFisicamente() {
+        // 1. Pre-armar bloqueo y silencio en caso de que alguien encienda el TV manualmente luego
+        prepararEstadoEnReposo()
+
+        // 2. Enviar KEYCODE_SLEEP (apagado estricto, nunca enciende por error)
+        enviarKeyEventHardware(KeyEvent.KEYCODE_SLEEP)
+
+        // 3. Si a los 900 ms la pantalla sigue encendida (modelos que solo aceptan POWER), enviar KEYCODE_POWER
+        handler.postDelayed({
+            if (obtenerEstadoDisplayPrincipal() == Display.STATE_ON && !tieneSesionActiva()) {
+                enviarKeyEventHardware(KeyEvent.KEYCODE_POWER)
+            }
+        }, 900L)
+    }
 
     private fun ajustarVolumenNativo(subir: Boolean) {
         try {
@@ -426,7 +442,9 @@ class OverlayService : Service() {
         }
     }
 
-    private fun descargarEInstalarOtaEnTv(urlApk: String) {
+    private fun descargarOtaEnTv(urlApk: String) {
+        otaEstado = "DESCARGANDO"
+        otaDetalle = "Iniciando descarga..."
         hardwareExecutor.execute {
             try {
                 val archivoDestino = File("/sdcard/Download/ejoc_overlay_update.apk")
@@ -435,40 +453,48 @@ class OverlayService : Service() {
                 val conn = (URL(urlApk).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = true
                     connectTimeout = 10000
-                    readTimeout = 25000
+                    readTimeout = 30000
                     setRequestProperty("User-Agent", "EjocOverlay-TV")
                 }
 
                 if (conn.responseCode == 200) {
+                    val totalBytes = conn.contentLength
                     conn.inputStream.use { input ->
                         FileOutputStream(archivoDestino).use { output ->
-                            input.copyTo(output)
+                            val buffer = ByteArray(8192)
+                            var leidos = 0
+                            var n: Int
+                            while (input.read(buffer).also { n = it } != -1) {
+                                output.write(buffer, 0, n)
+                                leidos += n
+                                if (totalBytes > 0) {
+                                    val pct = ((leidos * 100L) / totalBytes).toInt()
+                                    otaDetalle = "Descargando $pct%"
+                                }
+                            }
                         }
                     }
                     conn.disconnect()
 
                     if (archivoDestino.exists() && archivoDestino.length() > 100_000L) {
-                        val proc = Runtime.getRuntime().exec(
-                            arrayOf("pm", "install", "-r", "-g", archivoDestino.absolutePath)
-                        )
-                        val exitCode = proc.waitFor()
-                        if (exitCode != 0) {
-                            val intentInstall = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(
-                                    Uri.fromFile(archivoDestino),
-                                    "application/vnd.android.package-archive"
-                                )
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            startActivity(intentInstall)
-                        }
+                        otaEstado = "DESCARGADO"
+                        otaDetalle = "APK listo (${archivoDestino.length() / 1024} KB)"
+                    } else {
+                        otaEstado = "ERROR"
+                        otaDetalle = "Archivo incompleto"
                     }
+                } else {
+                    otaEstado = "ERROR"
+                    otaDetalle = "HTTP ${conn.responseCode}"
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                otaEstado = "ERROR"
+                otaDetalle = e.message ?: "Error de red"
+            }
         }
     }
 
-    private fun despertarYCambiarHdmi1() {
+    private fun despertarPantallaRapido() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             @Suppress("DEPRECATION")
@@ -478,10 +504,13 @@ class OverlayService : Service() {
             )
             wl.acquire(3000L)
         } catch (_: Exception) {}
-
         enviarKeyEventHardware(KeyEvent.KEYCODE_WAKEUP)
-        handler.postDelayed({ saltarAHdmi1Nativo() }, 1800L)
-        handler.postDelayed({ saltarAHdmi1Nativo() }, 3400L)
+    }
+
+    private fun despertarYCambiarHdmi1() {
+        despertarPantallaRapido()
+        handler.postDelayed({ saltarAHdmi1Nativo() }, 1600L)
+        handler.postDelayed({ saltarAHdmi1Nativo() }, 3200L)
     }
 
     private fun saltarAHdmi1Nativo() {
@@ -961,7 +990,7 @@ class OverlayService : Service() {
             val debeMostrar = esEspera || (ahoraMs < ocultarEnMillis)
             if (!debeMostrar) {
                 if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-                return EstadoTick.SESION_OCULTA_5S
+                return EstadoTick.SESION_OCULTA_3S
             }
 
             val transcurrido = (ahoraSeg - inicioLibre).toInt()
@@ -999,7 +1028,7 @@ class OverlayService : Service() {
             val debeMostrar = esAlerta || (ahoraMs < ocultarEnMillis)
             if (!debeMostrar) {
                 if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
-                return EstadoTick.SESION_OCULTA_5S
+                return EstadoTick.SESION_OCULTA_3S
             }
 
             val h = restante / 3600
@@ -1018,12 +1047,16 @@ class OverlayService : Service() {
 
             if (tarjeta.visibility != View.VISIBLE) tarjeta.visibility = View.VISIBLE
             return EstadoTick.VISIBLE_1S
+        } else if (memModo == "TIMER" && fin > 0L && restante <= 0) {
+            // Al llegar a 0: apagar el TV físicamente de inmediato y dejar el bloqueo/silencio armado por si lo encienden manualmente
+            memModo = "NONE"
+            memFin = 0L
+            ultimoFinRegistrado = 0L
+            persistirEstado("NONE", 0L, 0L)
+            if (tarjeta.visibility != View.GONE) tarjeta.visibility = View.GONE
+            apagarTvFisicamente()
+            return EstadoTick.REPOSO_DETENER
         } else {
-            if (memModo == "TIMER" && fin > 0L && restante <= 0) {
-                memModo = "NONE"
-                memFin = 0L
-                persistirEstado("NONE", 0L, 0L)
-            }
             ultimoFinRegistrado = 0L
         }
 
